@@ -20,6 +20,9 @@ import java.time.LocalDateTime;
 @AllArgsConstructor
 public class CountLikeUnlikeNoteMqDTO {
 
+    /** 关系和事件同事务写入。旧消息没有此字段。 */
+    private String eventId;
+
     /** 操作用户 ID */
     private Long userId;
 

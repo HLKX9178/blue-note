@@ -10,9 +10,7 @@ import java.time.LocalDateTime;
 /**
  * 笔记点赞 / 取消点赞 MQ 消息体.
  *
- * <p>笔记服务发往 {@code LikeUnlikeTopic}（Tag 区分点赞/取消），消费者落库 {@code t_note_like}
- * 后转发计数 MQ。{@code noteCreatorId} 用于计数服务同时更新用户维度获赞数（避免二次回查）。
- * 各服务自持一份 DTO，不跨服务共享。
+ * <p>新消息用于通知计数服务，关系已在本地事务中提交。重投保留相同 eventId。
  *
  * @author han
  * @date 2026/07/11
@@ -23,6 +21,9 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class LikeUnlikeNoteMqDTO {
+
+    /** 关系和事件同事务写入。旧消息没有此字段。 */
+    private String eventId;
 
     /** 操作用户 ID */
     private Long userId;

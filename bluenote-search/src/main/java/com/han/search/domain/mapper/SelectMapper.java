@@ -19,6 +19,8 @@ import java.util.Map;
  */
 public interface SelectMapper {
 
+    List<Long> publicNoteIds(@Param("ids") List<Long> ids);
+
     /**
      * 查询笔记文档所需的全字段数据（可按 noteId 单条、或按 userId 查该用户全部笔记）。
      *

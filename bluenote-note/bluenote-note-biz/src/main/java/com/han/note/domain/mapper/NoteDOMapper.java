@@ -16,6 +16,11 @@ import java.util.List;
  */
 public interface NoteDOMapper extends BaseMapper<NoteDO> {
 
+    /** 缓存命中时也要从主库核对当前权限。 */
+    NoteDO selectAccess(@Param("id") Long id);
+
+    List<Long> selectPublicIds(@Param("ids") List<Long> ids, @Param("author") Long author);
+
     /**
      * 查询正常展示中的笔记发布者 ID（status = 1）.
      *

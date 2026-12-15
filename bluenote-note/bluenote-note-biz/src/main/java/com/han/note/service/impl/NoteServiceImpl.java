@@ -68,7 +68,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.rocketmq.client.producer.SendCallback;
 import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.client.producer.TransactionSendResult;
+import org.apache.rocketmq.client.producer.LocalTransactionState;
+import org.apache.rocketmq.client.producer.SendStatus;
 import org.apache.rocketmq.spring.core.RocketMQTemplate;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -109,6 +112,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class NoteServiceImpl implements NoteService {
 
+    private final InteractionOutbox outbox;
     private final NoteDOMapper noteDOMapper;
     private final NoteLikeDOMapper noteLikeDOMapper;
     private final NoteCollectionDOMapper noteCollectionDOMapper;
@@ -126,7 +130,7 @@ public class NoteServiceImpl implements NoteService {
 
     /** 图文笔记图片数量上限 */
     private static final int MAX_IMG_COUNT = 8;
-    /** 空值哨兵：命中表示 DB 中确无此笔记（防缓存穿透） */
+    /** 旧版空值哨兵，主库已证实存在时忽略 */
     private static final String NULL_VALUE = "null";
     /** 笔记详情本地缓存 L1（Caffeine），存 JSON 串 */
     private static final Cache<Long, String> LOCAL_CACHE = Caffeine.newBuilder()
@@ -145,7 +149,6 @@ public class NoteServiceImpl implements NoteService {
 
     private static final DefaultRedisScript<Long> RBITMAP_CHECK_AND_ADD_SCRIPT = buildLongScript("/lua/rbitmap_check_and_add.lua");
     private static final DefaultRedisScript<Long> RBITMAP_CHECK_AND_REMOVE_SCRIPT = buildLongScript("/lua/rbitmap_check_and_remove.lua");
-    private static final DefaultRedisScript<Long> RBITMAP_ADD_AND_EXPIRE_SCRIPT = buildLongScript("/lua/rbitmap_add_and_expire.lua");
     private static final DefaultRedisScript<Long> RBITMAP_BATCH_ADD_AND_EXPIRE_SCRIPT = buildLongScript("/lua/rbitmap_batch_add_and_expire.lua");
     private static final DefaultRedisScript<Long> ZSET_CHECK_AND_UPDATE_SCRIPT = buildLongScript("/lua/zset_check_and_update.lua");
     private static final DefaultRedisScript<Long> ZSET_BATCH_ADD_AND_EXPIRE_SCRIPT = buildLongScript("/lua/zset_batch_add_and_expire.lua");
@@ -174,7 +177,7 @@ public class NoteServiceImpl implements NoteService {
      * 查询正常发布中的笔记最小信息.
      *
      * <p>仅回传 noteId 与 creatorId，供评论等服务做归属/存在性校验；SQL 层已按
-     * {@code status = 1} 过滤，非发布态或不存在时返回 data 为 null。
+     * {@code status = 1} 并核验公开状态，私密、非发布态或不存在时返回 data 为 null。
      *
      * @param request 查询入参
      * @return 笔记最小信息；不存在时 data 为 null
@@ -251,6 +254,11 @@ public class NoteServiceImpl implements NoteService {
             List<NoteItemRspVO> notes = JsonUtils.parseList(String.valueOf(cacheValue), NoteItemRspVO.class);
             if (notes == null || notes.isEmpty()) {
                 return null;
+            }
+            // 公开列表使用者可能不是作者。旧缓存可能来自可见性变更前的并发回填。
+            List<Long> ids = notes.stream().map(NoteItemRspVO::getNoteId).toList();
+            if (!noteDOMapper.selectPublicIds(ids, userId).containsAll(ids)) {
+                return null; // 回源重新分页，避免私密条目占据游标
             }
             // 按笔记 ID 降序，最新发布在前
             List<NoteItemRspVO> sorted = notes.stream()
@@ -361,7 +369,8 @@ public class NoteServiceImpl implements NoteService {
     @SuppressWarnings("unchecked")
     private void batchGetAndSetNoteIsLiked(List<NoteItemRspVO> noteVOS) {
         Long loginUserId = LoginUserContextHolder.getUserId();
-        // 未登录：保持默认未点赞
+        // 共享首屏可能由另一个用户回填，禁止继承其点赞状态。
+        noteVOS.forEach(vo -> vo.setIsLiked(false));
         if (Objects.isNull(loginUserId)) {
             return;
         }
@@ -495,18 +504,40 @@ public class NoteServiceImpl implements NoteService {
         // 7. 正文为空：无需保证与 ScyllaDB 一致，直接本地入库 + 发副作用 MQ（不发事务消息）
         if (isContentEmpty) {
             processPublishContentEmptyNote(creatorId, noteDO);
-            return Response.success();
+            return Response.success(noteId);
         }
 
         // 8. 正文非空：发送事务消息，本地事务写元数据成功后 KV 消费者才写正文，保证跨存储一致
         PublishNoteDTO publishNoteDTO = NoteConvert.INSTANCE.convertDO2DTO(noteDO);
         publishNoteDTO.setContent(content);
         Message<String> message = MessageBuilder.withPayload(JsonUtils.toJsonString(publishNoteDTO)).build();
-        TransactionSendResult transactionSendResult = rocketMQTemplate.sendMessageInTransaction(
-                MQConstants.TOPIC_PUBLISH_NOTE_TRANSACTION, message, null);
-        log.info("==> 发布笔记事务消息发送结果: {}", transactionSendResult.getLocalTransactionState());
+        TransactionSendResult result;
+        try {
+            result = rocketMQTemplate.sendMessageInTransaction(
+                    MQConstants.TOPIC_PUBLISH_NOTE_TRANSACTION, message, null);
+        } catch (RuntimeException e) {
+            // 请求可能已经到 Broker，不能建议用户立刻重复发布。
+            log.error("发布结果待核对 noteId={}, type={}", noteId, e.getClass().getSimpleName());
+            return pending(noteId);
+        }
+        return publishResult(noteId, result);
+    }
 
-        return Response.success();
+    static Response<?> publishResult(Long id, TransactionSendResult result) {
+        if (result != null && result.getLocalTransactionState() == LocalTransactionState.ROLLBACK_MESSAGE) {
+            return Response.fail(ResponseCodeEnum.NOTE_PUBLISH_FAIL);
+        }
+        if (result != null && result.getSendStatus() == SendStatus.SEND_OK
+                && result.getLocalTransactionState() == LocalTransactionState.COMMIT_MESSAGE) {
+            return Response.success(id); // 仅确认本地提交，正文由 KV 消费者异步持久化
+        }
+        return pending(id);
+    }
+
+    private static Response<?> pending(Long id) {
+        Response<Long> response = Response.fail(ResponseCodeEnum.NOTE_PUBLISH_PENDING);
+        response.setData(id);
+        return response;
     }
 
     /**
@@ -522,11 +553,21 @@ public class NoteServiceImpl implements NoteService {
         // 删除作者已发布列表缓存（延迟双删第一步）
         redisTemplate.delete(RedisKeyConstants.buildPublishedNoteListKey(creatorId));
         // 元数据入库
-        noteDOMapper.insert(noteDO);
+        if (noteDOMapper.insert(noteDO) != 1) {
+            throw new BizException(ResponseCodeEnum.NOTE_PUBLISH_FAIL);
+        }
         // 延迟双删第二步：约 1s 后二次删列表缓存
-        sendDelayDeleteNoteRedisCacheMq(noteId, creatorId);
+        try {
+            sendDelayDeleteNoteRedisCacheMq(noteId, creatorId);
+        } catch (RuntimeException e) {
+            log.warn("笔记已入库，列表缓存延迟失效未提交 noteId={}", noteId);
+        }
         // 通知计数服务：发布数 +1
-        sendNoteOperateMq(creatorId, noteId, NoteOperateEnum.PUBLISH);
+        try {
+            sendNoteOperateMq(creatorId, noteId, NoteOperateEnum.PUBLISH);
+        } catch (RuntimeException e) {
+            log.warn("笔记已入库，发布计数待对齐 noteId={}", noteId);
+        }
         // 通知搜索服务：重建 ES 文档
         sendNoteSyncEsMqAfterCommit(noteId, MQConstants.TAG_SYNC_ES_REBUILD);
     }
@@ -537,48 +578,40 @@ public class NoteServiceImpl implements NoteService {
         Long noteId = findNoteDetailReqVO.getId();
         Long userId = LoginUserContextHolder.getUserId();
 
+        // 内容允许走缓存，但旧副本不能决定权限。
+        NoteDO access = requireAccess(noteId, userId);
         // 1. L1 本地缓存（Caffeine）
         String localCacheJson = LOCAL_CACHE.getIfPresent(noteId);
         if (StringUtils.isNotBlank(localCacheJson)) {
-            log.info("==> 命中笔记详情本地缓存, noteId: {}", noteId);
-            FindNoteDetailRspVO vo = parseNoteDetail(localCacheJson);
-            checkNoteVisibleFromVO(userId, vo);
-            return Response.success(vo);
+            FindNoteDetailRspVO cached = usableDetail(localCacheJson, access);
+            if (cached != null) return Response.success(cached);
+            LOCAL_CACHE.invalidate(noteId);
         }
 
-        // 2. L2 分布式缓存（Redis）
+        // 2. 旧版本可能缓存过空正文或发布前的空值哨兵，此时回源重新读取。
         String redisKey = RedisKeyConstants.buildNoteDetailKey(noteId);
         Object redisValue = redisTemplate.opsForValue().get(redisKey);
-        if (Objects.nonNull(redisValue)) {
-            // 命中空值哨兵：DB 确无此笔记，回填 L1 空值后抛异常（防穿透）
-            if (NULL_VALUE.equals(redisValue)) {
-                noteTaskExecutor.execute(() -> LOCAL_CACHE.put(noteId, NULL_VALUE));
-                throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
-            }
+        if (redisValue != null) {
             String json = String.valueOf(redisValue);
-            FindNoteDetailRspVO vo = parseNoteDetail(json);
-            // 异步回填 L1
-            noteTaskExecutor.execute(() -> LOCAL_CACHE.put(noteId, json));
-            checkNoteVisibleFromVO(userId, vo);
-            return Response.success(vo);
+            FindNoteDetailRspVO cached = usableDetail(json, access);
+            if (cached != null) {
+                noteTaskExecutor.execute(() -> LOCAL_CACHE.put(noteId, json));
+                return Response.success(cached);
+            }
         }
 
         // 3. 回源数据库（仅查正常展示中的笔记 status=NORMAL）
         NoteDO noteDO = selectPublishedNote(noteId);
-        if (Objects.isNull(noteDO)) {
-            // 防穿透：异步写空值短 TTL
-            noteTaskExecutor.execute(() -> {
-                long expire = 60 + ThreadLocalRandom.current().nextInt(60);
-                redisTemplate.opsForValue().set(redisKey, NULL_VALUE, Duration.ofSeconds(expire));
-            });
-            throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
-        }
+        if (noteDO == null) throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
 
         // 4. 可见性校验
         checkNoteVisible(noteDO.getVisible(), userId, noteDO.getCreatorId());
 
         // 5. 并发调用下游服务：用户信息 + 笔记正文（CompletableFuture）
         FindNoteDetailRspVO rspVO = assembleNoteDetail(noteDO);
+        if (Boolean.FALSE.equals(noteDO.getContentEmpty()) && StringUtils.isBlank(rspVO.getContent())) {
+            throw new BizException(ResponseCodeEnum.NOTE_CONTENT_PENDING);
+        }
 
         // 6. 异步写 L1 + L2（长 TTL + 随机秒，防雪崩）
         String rspJson = JsonUtils.toJsonString(rspVO);
@@ -748,11 +781,24 @@ public class NoteServiceImpl implements NoteService {
             throw new BizException(ResponseCodeEnum.NOTE_CANT_VISIBLE_ONLY_ME);
         }
 
-        // 删 Redis 缓存 + 广播删各实例 L1
-        redisTemplate.delete(RedisKeyConstants.buildNoteDetailKey(noteId));
-        broadcastDeleteLocalCache(noteId);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                broadcastDeleteLocalCache(noteId);
+                try {
+                    redisTemplate.delete(List.of(RedisKeyConstants.buildNoteDetailKey(noteId),
+                            RedisKeyConstants.buildPublishedNoteListKey(currentUserId)));
+                } catch (RuntimeException e) {
+                    log.warn("私密笔记缓存立即失效失败 noteId={}", noteId);
+                }
+                try {
+                    sendDelayDeleteNoteRedisCacheMq(noteId, currentUserId);
+                } catch (RuntimeException e) {
+                    log.warn("私密笔记延迟失效任务提交失败 noteId={}", noteId);
+                }
+            }
+        });
 
-        // 发送 MQ，通知搜索服务：转仅自己可见=从公开索引移除，删除笔记 ES 文档（事务提交后再发）
         sendNoteSyncEsMqAfterCommit(noteId, MQConstants.TAG_SYNC_ES_DELETE);
 
         return Response.success();
@@ -909,14 +955,15 @@ public class NoteServiceImpl implements NoteService {
         return topicDO.getName();
     }
 
-    /**
-     * 解析缓存中的笔记详情 JSON（空值哨兵返回 null）.
-     */
-    private FindNoteDetailRspVO parseNoteDetail(String json) {
-        if (NULL_VALUE.equals(json)) {
-            throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
-        }
-        return JsonUtils.parseObject(json, FindNoteDetailRspVO.class);
+    static FindNoteDetailRspVO usableDetail(String json, NoteDO access) {
+        if (NULL_VALUE.equals(json)) return null;
+        FindNoteDetailRspVO vo = JsonUtils.parseObject(json, FindNoteDetailRspVO.class);
+        if (vo == null || !Objects.equals(vo.getId(), access.getId())
+                || !Objects.equals(vo.getCreatorId(), access.getCreatorId())
+                || !Objects.equals(vo.getVisible(), access.getVisible())) return null;
+        if (access.getContentEmpty() == null
+                || access.getContentEmpty() != StringUtils.isBlank(vo.getContent())) return null;
+        return vo;
     }
 
     /**
@@ -927,177 +974,50 @@ public class NoteServiceImpl implements NoteService {
      * @param creatorId   笔记作者 ID
      */
     private void checkNoteVisible(Integer visible, Long currUserId, Long creatorId) {
-        if (Objects.equals(visible, NoteVisibleEnum.PRIVATE.getCode())
+        if (!Objects.equals(visible, NoteVisibleEnum.PUBLIC.getCode())
                 && !Objects.equals(currUserId, creatorId)) {
             throw new BizException(ResponseCodeEnum.NOTE_PRIVATE);
         }
     }
 
-    /**
-     * 针对 VO 的可见性校验.
-     */
-    private void checkNoteVisibleFromVO(Long userId, FindNoteDetailRspVO vo) {
-        if (Objects.nonNull(vo)) {
-            checkNoteVisible(vo.getVisible(), userId, vo.getCreatorId());
-        }
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Response<?> likeNote(LikeNoteReqVO req) {
+        return changeLike(req.getId(), LikeUnlikeNoteTypeEnum.LIKE);
     }
 
     @Override
-    public Response<?> likeNote(LikeNoteReqVO likeNoteReqVO) {
-        Long noteId = likeNoteReqVO.getId();
+    @Transactional(rollbackFor = Exception.class)
+    public Response<?> unlikeNote(UnlikeNoteReqVO req) {
+        return changeLike(req.getId(), LikeUnlikeNoteTypeEnum.UNLIKE);
+    }
 
-        // 1. 校验笔记是否存在，并取发布者 ID（供计数服务更新用户维度获赞数）
-        Long creatorId = checkNoteExistAndGetCreatorId(noteId);
-
+    private Response<?> changeLike(Long noteId, LikeUnlikeNoteTypeEnum type) {
         Long userId = LoginUserContextHolder.getUserId();
-        String rbitmapKey = RedisKeyConstants.buildRBitmapNoteLikeKey(userId);
-        String zsetKey = RedisKeyConstants.buildZSetNoteLikeKey(userId);
-
-        // 2. Roaring Bitmap check-and-add：精确判断是否已点赞
-        Long result = stringRedisTemplate.execute(RBITMAP_CHECK_AND_ADD_SCRIPT,
-                Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-        NoteRBitmapAddResultEnum addEnum = NoteRBitmapAddResultEnum.valueOf(result);
-        if (Objects.isNull(addEnum)) {
-            throw new BizException(ResponseCodeEnum.SYSTEM_ERROR);
-        }
-
-        switch (addEnum) {
-            // 位图不存在（未初始化或已过期）：查 DB 校验，并回源初始化位图
-            case NOT_EXIST -> {
-                long expireSeconds = randomRBitmapExpireSeconds();
-                if (isNoteLikedInDb(userId, noteId)) {
-                    // 已点赞：异步全量回源位图后抛异常
-                    noteTaskExecutor.execute(() -> batchAddNoteLike2RBitmapAndExpire(userId, expireSeconds, rbitmapKey));
-                    throw new BizException(ResponseCodeEnum.NOTE_ALREADY_LIKED);
-                }
-                // 未点赞：先把历史点赞全量灌入位图，再置位当前笔记
-                batchAddNoteLike2RBitmapAndExpire(userId, expireSeconds, rbitmapKey);
-                stringRedisTemplate.execute(RBITMAP_ADD_AND_EXPIRE_SCRIPT,
-                        Collections.singletonList(rbitmapKey),
-                        String.valueOf(noteId), String.valueOf(expireSeconds));
-            }
-            // 位图精确判定已点赞：直接抛异常（Roaring 无误判，去掉原布隆的二次校验）
-            case ALREADY -> throw new BizException(ResponseCodeEnum.NOTE_ALREADY_LIKED);
-            // 置位成功，确认未点赞，继续
-            case SUCCESS -> {
-            }
-        }
-
-        // 3. 更新用户点赞 ZSET 列表（最近点赞列表，逻辑保持不变）
+        Long creatorId = requireAccess(noteId, userId).getCreatorId();
         LocalDateTime now = LocalDateTime.now();
-        long timestamp = DateUtils.localDateTime2Timestamp(now);
-        Long zsetResult = stringRedisTemplate.execute(ZSET_CHECK_AND_UPDATE_SCRIPT,
-                Collections.singletonList(zsetKey),
-                String.valueOf(noteId), String.valueOf(timestamp), String.valueOf(NOTE_LIKE_ZSET_MAX_SIZE));
-        if (Objects.equals(zsetResult, NoteRBitmapAddResultEnum.NOT_EXIST.getCode())) {
-            initNoteLikeZSetAndAddCurrent(userId, zsetKey, noteId, timestamp);
+        boolean add = type == LikeUnlikeNoteTypeEnum.LIKE;
+        int changed = add
+                ? noteLikeDOMapper.insertOrUpdateLike(NoteLikeDO.builder().userId(userId).noteId(noteId)
+                        .status(type.getCode()).createTime(now).build())
+                : noteLikeDOMapper.update(null, new LambdaUpdateWrapper<NoteLikeDO>()
+                        .eq(NoteLikeDO::getUserId, userId).eq(NoteLikeDO::getNoteId, noteId)
+                        .eq(NoteLikeDO::getStatus, LikeUnlikeNoteTypeEnum.LIKE.getCode())
+                        .set(NoteLikeDO::getStatus, type.getCode()).set(NoteLikeDO::getCreateTime, now));
+        if (changed == 0) {
+            throw new BizException(add ? ResponseCodeEnum.NOTE_ALREADY_LIKED : ResponseCodeEnum.NOTE_NOT_LIKED);
         }
-
-        // 4. 发送顺序 MQ，异步落库 t_note_like 并转发计数
-        sendLikeUnlikeMq(userId, noteId, creatorId, LikeUnlikeNoteTypeEnum.LIKE, now);
-
+        enqueueLikeUnlike(userId, noteId, creatorId, type, now);
         return Response.success();
     }
 
-    @Override
-    public Response<?> unlikeNote(UnlikeNoteReqVO unlikeNoteReqVO) {
-        Long noteId = unlikeNoteReqVO.getId();
-
-        // 1. 校验笔记是否存在，并取发布者 ID
-        Long creatorId = checkNoteExistAndGetCreatorId(noteId);
-
-        Long userId = LoginUserContextHolder.getUserId();
-        String rbitmapKey = RedisKeyConstants.buildRBitmapNoteLikeKey(userId);
-
-        // 2. Roaring Bitmap 校验并清位（一次调用完成「校验 + 取消」）
-        Long result = stringRedisTemplate.execute(RBITMAP_CHECK_AND_REMOVE_SCRIPT,
-                Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-        NoteRBitmapCheckResultEnum checkEnum = NoteRBitmapCheckResultEnum.valueOf(result);
-        if (Objects.isNull(checkEnum)) {
-            throw new BizException(ResponseCodeEnum.SYSTEM_ERROR);
-        }
-
-        switch (checkEnum) {
-            // 位图不存在：查 DB，未点赞则拒绝；已点赞则异步「重建位图 → 清当前位」保持一致
-            case NOT_EXIST -> {
-                if (!isNoteLikedInDb(userId, noteId)) {
-                    throw new BizException(ResponseCodeEnum.NOTE_NOT_LIKED);
-                }
-                noteTaskExecutor.execute(() -> {
-                    batchAddNoteLike2RBitmapAndExpire(userId, randomRBitmapExpireSeconds(), rbitmapKey);
-                    stringRedisTemplate.execute(RBITMAP_CHECK_AND_REMOVE_SCRIPT,
-                            Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-                });
-            }
-            // 位图精确判定未点赞：无法取消
-            case NOT_MARKED -> throw new BizException(ResponseCodeEnum.NOTE_NOT_LIKED);
-            // 位图已清位（原为已点赞），继续
-            case MARKED -> {
-            }
-        }
-
-        // 3. 删除 ZSET 中的点赞笔记
-        String zsetKey = RedisKeyConstants.buildZSetNoteLikeKey(userId);
-        stringRedisTemplate.opsForZSet().remove(zsetKey, String.valueOf(noteId));
-
-        // 4. 发送顺序 MQ，异步更新落库
-        sendLikeUnlikeMq(userId, noteId, creatorId, LikeUnlikeNoteTypeEnum.UNLIKE, LocalDateTime.now());
-
-        return Response.success();
-    }
-
-    /**
-     * 校验笔记是否存在，若存在返回其发布者 ID（L1 → Redis → DB 三级）.
-     *
-     * <p>缓存命中直接读发布者 ID；回源 DB 命中后异步刷新笔记详情缓存（尽力而为），
-     * 避免热点笔记的点赞/收藏流量都打到数据库。
-     *
-     * @param noteId 笔记 ID
-     * @return 发布者用户 ID
-     * @throws BizException 笔记不存在（NOTE_NOT_FOUND）
-     */
-    private Long checkNoteExistAndGetCreatorId(Long noteId) {
-        // 1. L1 本地缓存
-        String localJson = LOCAL_CACHE.getIfPresent(noteId);
-        if (StringUtils.isNotBlank(localJson)) {
-            if (NULL_VALUE.equals(localJson)) {
-                throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
-            }
-            FindNoteDetailRspVO vo = JsonUtils.parseObject(localJson, FindNoteDetailRspVO.class);
-            if (Objects.nonNull(vo) && Objects.nonNull(vo.getCreatorId())) {
-                return vo.getCreatorId();
-            }
-        }
-
-        // 2. L2 分布式缓存（Redis）
-        String redisKey = RedisKeyConstants.buildNoteDetailKey(noteId);
-        Object redisValue = redisTemplate.opsForValue().get(redisKey);
-        if (Objects.nonNull(redisValue)) {
-            if (NULL_VALUE.equals(redisValue)) {
-                throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
-            }
-            FindNoteDetailRspVO vo = JsonUtils.parseObject(String.valueOf(redisValue), FindNoteDetailRspVO.class);
-            if (Objects.nonNull(vo) && Objects.nonNull(vo.getCreatorId())) {
-                return vo.getCreatorId();
-            }
-        }
-
-        // 3. 回源数据库（仅正常展示 status=NORMAL 的笔记）
-        Long creatorId = noteDOMapper.selectCreatorIdByNoteId(noteId);
-        if (Objects.isNull(creatorId)) {
+    private NoteDO requireAccess(Long noteId, Long userId) {
+        NoteDO access = noteDOMapper.selectAccess(noteId);
+        if (access == null || access.getCreatorId() == null) {
             throw new BizException(ResponseCodeEnum.NOTE_NOT_FOUND);
         }
-
-        // 异步回源笔记详情缓存（尽力而为，失败仅 debug 日志）
-        noteTaskExecutor.execute(() -> {
-            try {
-                findNoteDetail(FindNoteDetailReqVO.builder().id(noteId).build());
-            } catch (Exception e) {
-                log.debug("==> 点赞/收藏校验异步回源笔记详情缓存失败, noteId: {}", noteId, e);
-            }
-        });
-
-        return creatorId;
+        checkNoteVisible(access.getVisible(), userId, access.getCreatorId());
+        return access;
     }
 
     /**
@@ -1195,7 +1115,7 @@ public class NoteServiceImpl implements NoteService {
     }
 
     /**
-     * 顺序发送点赞 / 取消点赞 MQ（Topic:Tag，hashKey = userId 保证同用户按序落库）.
+     * 在当前事务记录点赞 / 取消点赞事件。
      *
      * @param userId     操作用户 ID
      * @param noteId     笔记 ID
@@ -1203,9 +1123,10 @@ public class NoteServiceImpl implements NoteService {
      * @param type       操作类型（点赞 / 取消点赞）
      * @param createTime 操作时间
      */
-    private void sendLikeUnlikeMq(Long userId, Long noteId, Long creatorId,
+    private void enqueueLikeUnlike(Long userId, Long noteId, Long creatorId,
                                   LikeUnlikeNoteTypeEnum type, LocalDateTime createTime) {
         LikeUnlikeNoteMqDTO dto = LikeUnlikeNoteMqDTO.builder()
+                .eventId(UUID.randomUUID().toString())
                 .userId(userId)
                 .noteId(noteId)
                 .type(type.getCode())
@@ -1213,119 +1134,97 @@ public class NoteServiceImpl implements NoteService {
                 .noteCreatorId(creatorId)
                 .build();
 
-        Message<String> message = MessageBuilder.withPayload(JsonUtils.toJsonString(dto)).build();
         String tag = type == LikeUnlikeNoteTypeEnum.LIKE ? MQConstants.TAG_LIKE : MQConstants.TAG_UNLIKE;
         String destination = MQConstants.TOPIC_LIKE_UNLIKE + ":" + tag;
-        String desc = type == LikeUnlikeNoteTypeEnum.LIKE ? "点赞" : "取消点赞";
+        appendInteraction(dto.getEventId(), new InteractionOutbox.Refresh(userId, noteId, true),
+                destination, JsonUtils.toJsonString(dto));
+    }
 
-        // 异步顺序发送，提升接口响应速度
-        rocketMQTemplate.asyncSendOrderly(destination, message, String.valueOf(userId), new SendCallback() {
-            @Override
-            public void onSuccess(SendResult sendResult) {
-                log.info("==> 【笔记{}】MQ 发送成功, SendResult: {}", desc, sendResult);
-            }
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Response<?> collectNote(CollectNoteReqVO req) {
+        return changeCollection(req.getId(), CollectUnCollectNoteTypeEnum.COLLECT);
+    }
 
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Response<?> unCollectNote(UnCollectNoteReqVO req) {
+        return changeCollection(req.getId(), CollectUnCollectNoteTypeEnum.UN_COLLECT);
+    }
+
+    private Response<?> changeCollection(Long noteId, CollectUnCollectNoteTypeEnum type) {
+        Long userId = LoginUserContextHolder.getUserId();
+        Long creatorId = requireAccess(noteId, userId).getCreatorId();
+        LocalDateTime now = LocalDateTime.now();
+        boolean add = type == CollectUnCollectNoteTypeEnum.COLLECT;
+        int changed = add
+                ? noteCollectionDOMapper.insertOrUpdateCollect(NoteCollectionDO.builder().userId(userId).noteId(noteId)
+                        .status(type.getCode()).createTime(now).build())
+                : noteCollectionDOMapper.update(null, new LambdaUpdateWrapper<NoteCollectionDO>()
+                        .eq(NoteCollectionDO::getUserId, userId).eq(NoteCollectionDO::getNoteId, noteId)
+                        .eq(NoteCollectionDO::getStatus, CollectUnCollectNoteTypeEnum.COLLECT.getCode())
+                        .set(NoteCollectionDO::getStatus, type.getCode()).set(NoteCollectionDO::getCreateTime, now));
+        if (changed == 0) {
+            throw new BizException(add ? ResponseCodeEnum.NOTE_ALREADY_COLLECTED : ResponseCodeEnum.NOTE_NOT_COLLECTED);
+        }
+        enqueueCollectUnCollect(userId, noteId, creatorId, type, now);
+        return Response.success();
+    }
+
+    private void appendInteraction(String id, InteractionOutbox.Refresh key, String destination, String body) {
+        outbox.append(id, key, destination, body);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
-            public void onException(Throwable throwable) {
-                log.error("==> 【笔记{}】MQ 发送异常: ", desc, throwable);
+            public void afterCommit() {
+                try {
+                    refreshInteraction(key);
+                } catch (RuntimeException e) {
+                    log.warn("互动缓存待补偿 eventId={} type={}", id, e.getClass().getSimpleName());
+                }
             }
         });
     }
 
-    @Override
-    public Response<?> collectNote(CollectNoteReqVO collectNoteReqVO) {
-        Long noteId = collectNoteReqVO.getId();
-
-        // 1. 校验笔记是否存在，并取发布者 ID（供计数服务更新用户维度获藏数）
-        Long creatorId = checkNoteExistAndGetCreatorId(noteId);
-
-        Long userId = LoginUserContextHolder.getUserId();
-        String rbitmapKey = RedisKeyConstants.buildRBitmapNoteCollectKey(userId);
-        String zsetKey = RedisKeyConstants.buildZSetNoteCollectKey(userId);
-
-        // 2. Roaring Bitmap check-and-add：精确判断是否已收藏
-        Long result = stringRedisTemplate.execute(RBITMAP_CHECK_AND_ADD_SCRIPT,
-                Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-        NoteRBitmapAddResultEnum addEnum = NoteRBitmapAddResultEnum.valueOf(result);
-        if (Objects.isNull(addEnum)) {
-            throw new BizException(ResponseCodeEnum.SYSTEM_ERROR);
+    /** 提交后立即刷新，补发时也按数据库当前状态修复，不能回放过期操作。 */
+    @EventListener
+    public void refreshInteraction(InteractionOutbox.Refresh key) {
+        Long userId = key.userId();
+        Long noteId = key.noteId();
+        boolean like = key.like();
+        String bitmap = like ? RedisKeyConstants.buildRBitmapNoteLikeKey(userId)
+                : RedisKeyConstants.buildRBitmapNoteCollectKey(userId);
+        String zset = like ? RedisKeyConstants.buildZSetNoteLikeKey(userId)
+                : RedisKeyConstants.buildZSetNoteCollectKey(userId);
+        LocalDateTime activeSince;
+        if (like) {
+            NoteLikeDO row = noteLikeDOMapper.selectOne(new LambdaQueryWrapper<NoteLikeDO>()
+                    .eq(NoteLikeDO::getUserId, userId).eq(NoteLikeDO::getNoteId, noteId)
+                    .eq(NoteLikeDO::getStatus, LikeUnlikeNoteTypeEnum.LIKE.getCode()));
+            activeSince = row == null ? null : row.getCreateTime();
+        } else {
+            NoteCollectionDO row = noteCollectionDOMapper.selectOne(new LambdaQueryWrapper<NoteCollectionDO>()
+                    .eq(NoteCollectionDO::getUserId, userId).eq(NoteCollectionDO::getNoteId, noteId)
+                    .eq(NoteCollectionDO::getStatus, CollectUnCollectNoteTypeEnum.COLLECT.getCode()));
+            activeSince = row == null ? null : row.getCreateTime();
         }
-
-        switch (addEnum) {
-            case NOT_EXIST -> {
-                long expireSeconds = randomRBitmapExpireSeconds();
-                if (isNoteCollectedInDb(userId, noteId)) {
-                    noteTaskExecutor.execute(() -> batchAddNoteCollect2RBitmapAndExpire(userId, expireSeconds, rbitmapKey));
-                    throw new BizException(ResponseCodeEnum.NOTE_ALREADY_COLLECTED);
-                }
-                batchAddNoteCollect2RBitmapAndExpire(userId, expireSeconds, rbitmapKey);
-                stringRedisTemplate.execute(RBITMAP_ADD_AND_EXPIRE_SCRIPT,
-                        Collections.singletonList(rbitmapKey),
-                        String.valueOf(noteId), String.valueOf(expireSeconds));
-            }
-            case ALREADY -> throw new BizException(ResponseCodeEnum.NOTE_ALREADY_COLLECTED);
-            case SUCCESS -> {
-            }
+        if (activeSince == null) {
+            stringRedisTemplate.execute(RBITMAP_CHECK_AND_REMOVE_SCRIPT, List.of(bitmap), noteId.toString());
+            stringRedisTemplate.opsForZSet().remove(zset, noteId.toString());
+            return;
         }
-
-        // 3. 更新用户收藏 ZSET 列表（保持不变）
-        LocalDateTime now = LocalDateTime.now();
-        long timestamp = DateUtils.localDateTime2Timestamp(now);
-        Long zsetResult = stringRedisTemplate.execute(ZSET_CHECK_AND_UPDATE_SCRIPT,
-                Collections.singletonList(zsetKey),
-                String.valueOf(noteId), String.valueOf(timestamp), String.valueOf(NOTE_COLLECT_ZSET_MAX_SIZE));
-        if (Objects.equals(zsetResult, NoteRBitmapAddResultEnum.NOT_EXIST.getCode())) {
-            initNoteCollectZSetAndAddCurrent(userId, zsetKey, noteId, timestamp);
+        Long added = stringRedisTemplate.execute(RBITMAP_CHECK_AND_ADD_SCRIPT, List.of(bitmap), noteId.toString());
+        if (Objects.equals(added, NoteRBitmapAddResultEnum.NOT_EXIST.getCode())) {
+            if (like) batchAddNoteLike2RBitmapAndExpire(userId, randomRBitmapExpireSeconds(), bitmap);
+            else batchAddNoteCollect2RBitmapAndExpire(userId, randomRBitmapExpireSeconds(), bitmap);
         }
-
-        // 4. 发送顺序 MQ，异步落库 t_note_collection 并转发计数
-        sendCollectUnCollectMq(userId, noteId, creatorId, CollectUnCollectNoteTypeEnum.COLLECT, now);
-
-        return Response.success();
-    }
-
-    @Override
-    public Response<?> unCollectNote(UnCollectNoteReqVO unCollectNoteReqVO) {
-        Long noteId = unCollectNoteReqVO.getId();
-
-        // 1. 校验笔记是否存在，并取发布者 ID
-        Long creatorId = checkNoteExistAndGetCreatorId(noteId);
-
-        Long userId = LoginUserContextHolder.getUserId();
-        String rbitmapKey = RedisKeyConstants.buildRBitmapNoteCollectKey(userId);
-
-        // 2. Roaring Bitmap 校验并清位
-        Long result = stringRedisTemplate.execute(RBITMAP_CHECK_AND_REMOVE_SCRIPT,
-                Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-        NoteRBitmapCheckResultEnum checkEnum = NoteRBitmapCheckResultEnum.valueOf(result);
-        if (Objects.isNull(checkEnum)) {
-            throw new BizException(ResponseCodeEnum.SYSTEM_ERROR);
+        long timestamp = DateUtils.localDateTime2Timestamp(activeSince);
+        int limit = like ? NOTE_LIKE_ZSET_MAX_SIZE : NOTE_COLLECT_ZSET_MAX_SIZE;
+        Long updated = stringRedisTemplate.execute(ZSET_CHECK_AND_UPDATE_SCRIPT, List.of(zset),
+                noteId.toString(), String.valueOf(timestamp), String.valueOf(limit));
+        if (Objects.equals(updated, NoteRBitmapAddResultEnum.NOT_EXIST.getCode())) {
+            if (like) initNoteLikeZSetAndAddCurrent(userId, zset, noteId, timestamp);
+            else initNoteCollectZSetAndAddCurrent(userId, zset, noteId, timestamp);
         }
-
-        switch (checkEnum) {
-            case NOT_EXIST -> {
-                if (!isNoteCollectedInDb(userId, noteId)) {
-                    throw new BizException(ResponseCodeEnum.NOTE_NOT_COLLECTED);
-                }
-                noteTaskExecutor.execute(() -> {
-                    batchAddNoteCollect2RBitmapAndExpire(userId, randomRBitmapExpireSeconds(), rbitmapKey);
-                    stringRedisTemplate.execute(RBITMAP_CHECK_AND_REMOVE_SCRIPT,
-                            Collections.singletonList(rbitmapKey), String.valueOf(noteId));
-                });
-            }
-            case NOT_MARKED -> throw new BizException(ResponseCodeEnum.NOTE_NOT_COLLECTED);
-            case MARKED -> {
-            }
-        }
-
-        // 3. 删除 ZSET 中的收藏笔记
-        String zsetKey = RedisKeyConstants.buildZSetNoteCollectKey(userId);
-        stringRedisTemplate.opsForZSet().remove(zsetKey, String.valueOf(noteId));
-
-        // 4. 发送顺序 MQ，异步更新落库
-        sendCollectUnCollectMq(userId, noteId, creatorId, CollectUnCollectNoteTypeEnum.UN_COLLECT, LocalDateTime.now());
-
-        return Response.success();
     }
 
     @Override
@@ -1333,6 +1232,7 @@ public class NoteServiceImpl implements NoteService {
             FindNoteIsLikedAndCollectedReqVO findNoteIsLikedAndCollectedReqVO) {
         Long noteId = findNoteIsLikedAndCollectedReqVO.getNoteId();
         Long currUserId = LoginUserContextHolder.getUserId();
+        requireAccess(noteId, currUserId);
 
         // 默认未点赞、未收藏（未登录用户直接返回 false）
         boolean isLiked = false;
@@ -1490,7 +1390,7 @@ public class NoteServiceImpl implements NoteService {
     }
 
     /**
-     * 顺序发送收藏 / 取消收藏 MQ（Topic:Tag，hashKey = userId 保证同用户按序落库）.
+     * 在当前事务记录收藏 / 取消收藏事件。
      *
      * @param userId     操作用户 ID
      * @param noteId     笔记 ID
@@ -1498,9 +1398,10 @@ public class NoteServiceImpl implements NoteService {
      * @param type       操作类型（收藏 / 取消收藏）
      * @param createTime 操作时间
      */
-    private void sendCollectUnCollectMq(Long userId, Long noteId, Long creatorId,
+    private void enqueueCollectUnCollect(Long userId, Long noteId, Long creatorId,
                                         CollectUnCollectNoteTypeEnum type, LocalDateTime createTime) {
         CollectUnCollectNoteMqDTO dto = CollectUnCollectNoteMqDTO.builder()
+                .eventId(UUID.randomUUID().toString())
                 .userId(userId)
                 .noteId(noteId)
                 .type(type.getCode())
@@ -1508,22 +1409,10 @@ public class NoteServiceImpl implements NoteService {
                 .noteCreatorId(creatorId)
                 .build();
 
-        Message<String> message = MessageBuilder.withPayload(JsonUtils.toJsonString(dto)).build();
         String tag = type == CollectUnCollectNoteTypeEnum.COLLECT ? MQConstants.TAG_COLLECT : MQConstants.TAG_UNCOLLECT;
         String destination = MQConstants.TOPIC_COLLECT_UNCOLLECT + ":" + tag;
-        String desc = type == CollectUnCollectNoteTypeEnum.COLLECT ? "收藏" : "取消收藏";
-
-        rocketMQTemplate.asyncSendOrderly(destination, message, String.valueOf(userId), new SendCallback() {
-            @Override
-            public void onSuccess(SendResult sendResult) {
-                log.info("==> 【笔记{}】MQ 发送成功, SendResult: {}", desc, sendResult);
-            }
-
-            @Override
-            public void onException(Throwable throwable) {
-                log.error("==> 【笔记{}】MQ 发送异常: ", desc, throwable);
-            }
-        });
+        appendInteraction(dto.getEventId(), new InteractionOutbox.Refresh(userId, noteId, false),
+                destination, JsonUtils.toJsonString(dto));
     }
 
     /**
@@ -1574,11 +1463,19 @@ public class NoteServiceImpl implements NoteService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    sendNoteSyncEsMq(noteId, tag);
+                    trySendNoteSyncEsMq(noteId, tag);
                 }
             });
         } else {
+            trySendNoteSyncEsMq(noteId, tag);
+        }
+    }
+
+    private void trySendNoteSyncEsMq(Long noteId, String tag) {
+        try {
             sendNoteSyncEsMq(noteId, tag);
+        } catch (RuntimeException e) {
+            log.warn("笔记写入已提交，搜索索引待同步 noteId={}", noteId);
         }
     }
 

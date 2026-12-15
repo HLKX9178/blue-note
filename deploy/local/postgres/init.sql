@@ -1,6 +1,6 @@
 \set ON_ERROR_STOP on
 
--- PostgreSQL's entrypoint runs this file only when the data volume is empty.
+-- Run once on an empty database. Seed rows below are not idempotent.
 -- Keep role/permission and channel/topic tables ahead of their seed rows.
 \ir /schema/sql/t_role.sql
 \ir /schema/sql/t_permission.sql
@@ -13,6 +13,7 @@
 \ir /schema/sql/t_note.sql
 \ir /schema/sql/t_note_like.sql
 \ir /schema/sql/t_note_collection.sql
+\ir /schema/sql/t_note_interaction_outbox.sql
 \ir /schema/sql/t_comment.sql
 \ir /schema/sql/t_comment_like.sql
 \ir /schema/sql/t_fans.sql

@@ -15,7 +15,7 @@
         SELECT id AS note_id, creator_id
         FROM t_note
         WHERE id = #{noteId}
-          AND status = 1
+          AND status = 1 AND visible = 0
     </select>
 
     <!-- 游标分页查询博主已发布笔记：公开(visible=0) + 正常展示(status=1)，按 ID 降序，每页 20 条 -->
@@ -39,4 +39,13 @@
         WHERE id = #{noteId}
     </select>
 
+    <select id="selectAccess" resultType="com.han.note.domain.dataobject.NoteDO" useCache="false">
+        SELECT id, creator_id AS "creatorId", visible, is_content_empty AS "contentEmpty"
+        FROM t_note WHERE id = #{id} AND status = 1
+    </select>
+
+    <select id="selectPublicIds" resultType="java.lang.Long" useCache="false">
+        SELECT id FROM t_note WHERE visible = 0 AND status = 1 AND creator_id = #{author} AND id IN
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
 </mapper>

@@ -54,6 +54,7 @@ import java.util.Objects;
 public class NoteServiceImpl implements NoteService {
 
     private final ElasticsearchClient elasticsearchClient;
+    private final com.han.search.domain.mapper.SelectMapper selectMapper;
 
     /** 每页展示数量 */
     private static final int PAGE_SIZE = 10;
@@ -124,6 +125,12 @@ public class NoteServiceImpl implements NoteService {
             throw new BizException(ResponseCodeEnum.SYSTEM_ERROR);
         }
 
+        // ES 删除可能滞后。主库不可用时抛错，禁止回退到未经核验的命中。
+        if (!rspVOS.isEmpty()) {
+            List<Long> ids = rspVOS.stream().map(SearchNoteRspVO::getNoteId).toList();
+            var allowed = new java.util.HashSet<>(selectMapper.publicNoteIds(ids));
+            rspVOS.removeIf(note -> !allowed.contains(note.getNoteId()));
+        }
         return PageResponse.success(rspVOS, pageNo, total);
     }
 

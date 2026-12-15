@@ -62,7 +62,7 @@ public class PublishNote2DBLocalTransactionListener implements RocketMQLocalTran
         // 2. 执行本地事务：元数据入库，失败则 ROLLBACK 作废 half 消息（KV 不落库）
         try {
             NoteDO noteDO = NoteConvert.INSTANCE.convertDTO2DO(publishNoteDTO);
-            noteDOMapper.insert(noteDO);
+            if (noteDOMapper.insert(noteDO) != 1) return RocketMQLocalTransactionState.ROLLBACK;
         } catch (Exception e) {
             log.error("==> 事务消息：笔记元数据入库失败, noteId: {}", noteId, e);
             return RocketMQLocalTransactionState.ROLLBACK;
@@ -72,9 +72,17 @@ public class PublishNote2DBLocalTransactionListener implements RocketMQLocalTran
         // 3.1 延迟双删第二步：约 1s 后二次删列表缓存
         sendDelayDeleteNoteRedisCacheMq(noteId, creatorId);
         // 3.2 通知计数服务：发布数 +1
-        sendNoteOperateMq(creatorId, noteId);
+        try {
+            sendNoteOperateMq(creatorId, noteId);
+        } catch (RuntimeException e) {
+            log.warn("发布计数待对齐 noteId={}", noteId);
+        }
         // 3.3 通知搜索服务：重建 ES 文档
-        sendNoteSyncEsMq(noteId);
+        try {
+            sendNoteSyncEsMq(noteId);
+        } catch (RuntimeException e) {
+            log.warn("搜索索引待同步 noteId={}", noteId);
+        }
 
         // 4. 提交事务：half 消息转正式消息，KV 消费者可见并写正文
         return RocketMQLocalTransactionState.COMMIT;
@@ -90,8 +98,13 @@ public class PublishNote2DBLocalTransactionListener implements RocketMQLocalTran
         log.info("==> 事务消息：开始事务回查, noteId: {}", noteId);
 
         // 元数据已入库说明本地事务执行成功，否则失败
-        int count = noteDOMapper.selectCountByNoteId(noteId);
-        return count >= 1 ? RocketMQLocalTransactionState.COMMIT : RocketMQLocalTransactionState.ROLLBACK;
+        try {
+            int count = noteDOMapper.selectCountByNoteId(noteId);
+            return count >= 1 ? RocketMQLocalTransactionState.COMMIT : RocketMQLocalTransactionState.ROLLBACK;
+        } catch (RuntimeException e) {
+            log.warn("事务回查暂不可用 noteId={}", noteId);
+            return RocketMQLocalTransactionState.UNKNOWN;
+        }
     }
 
     /**

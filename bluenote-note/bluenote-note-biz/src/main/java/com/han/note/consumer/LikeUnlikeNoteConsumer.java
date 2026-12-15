@@ -78,6 +78,7 @@ public class LikeUnlikeNoteConsumer {
                 List<LikeUnlikeNoteMqDTO> dtos = msgs.stream()
                         .map(m -> JsonUtils.parseObject(new String(m.getBody(), StandardCharsets.UTF_8), LikeUnlikeNoteMqDTO.class))
                         .filter(Objects::nonNull)
+                        .filter(d -> d.getEventId() == null) // 只补写旧版消息，迟到的新事件不能覆盖当前关系
                         .toList();
 
                 // 内存合并：同 (userId, noteId) 取批次内最后一条作为最终状态

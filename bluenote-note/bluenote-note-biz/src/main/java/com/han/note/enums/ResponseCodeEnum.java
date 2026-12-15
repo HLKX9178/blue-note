@@ -20,6 +20,8 @@ public enum ResponseCodeEnum implements BaseExceptionInterface {
     PARAM_NOT_VALID("NOTE-10001", "参数错误"),
 
     // ----------- 业务异常状态码 -----------
+    NOTE_PUBLISH_PENDING("NOTE-20012", "发布结果待确认，请先查询，勿重复发布"),
+    NOTE_CONTENT_PENDING("NOTE-20013", "正文尚未就绪，请稍后刷新"),
     NOTE_TYPE_ERROR("NOTE-20000", "未知的笔记类型"),
     NOTE_PUBLISH_FAIL("NOTE-20001", "笔记发布失败"),
     NOTE_NOT_FOUND("NOTE-20002", "笔记不存在"),

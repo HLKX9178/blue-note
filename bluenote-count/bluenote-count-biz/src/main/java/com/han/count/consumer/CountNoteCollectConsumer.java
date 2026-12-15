@@ -27,14 +27,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 计数：笔记收藏数消费者（高并发，Reactor 聚合写）.
- *
- * <p>与点赞数消费者同构：{@code bufferTimeout(1000, 1s)} 聚合，按笔记 ID 净算增量后同时
- * {@code HINCRBY} 笔记维度（被收藏数）与用户维度（发布者获藏数），再转发落库 MQ。
- *
- * <p>本消费者已改为**并行直消费源 Topic** {@link MQConstants#TOPIC_COLLECT_UNCOLLECT}（与 note 收藏
- * 落库消费者并行）。幂等门移除的短时计数漂移由 bluenote-data-align 日次纠偏自愈；源体
- * {@code CountCollectUnCollectNoteMqDTO} 字段与源 {@code CollectUnCollectNoteMqDTO} 一致，可直接解析。
+ * 带 eventId 的消息在确认前完成幂等计数，异常交给 RocketMQ 重试。
+ * 旧消息仅在迁移期间走原有批处理路径。
  *
  * @author han
  * @date 2026/07/11
@@ -48,6 +42,7 @@ import java.util.Objects;
         topic = MQConstants.TOPIC_COLLECT_UNCOLLECT)
 public class CountNoteCollectConsumer implements RocketMQListener<String> {
 
+    private final InteractionCounts interactionCounts;
     private final RedisTemplate<String, Object> redisTemplate;
     private final RocketMQTemplate rocketMQTemplate;
 
@@ -75,6 +70,13 @@ public class CountNoteCollectConsumer implements RocketMQListener<String> {
 
     @Override
     public void onMessage(String body) {
+        CountCollectUnCollectNoteMqDTO event = JsonUtils.parseObject(body, CountCollectUnCollectNoteMqDTO.class);
+        if (event == null) throw new IllegalArgumentException("Invalid interaction");
+        if (event.getEventId() != null) {
+            interactionCounts.apply(event.getEventId(), event.getNoteId(), event.getNoteCreatorId(),
+                    event.getType(), false);
+            return;
+        }
         sink.emitNext(body, Sinks.EmitFailureHandler.busyLooping(Duration.ofSeconds(1)));
     }
 

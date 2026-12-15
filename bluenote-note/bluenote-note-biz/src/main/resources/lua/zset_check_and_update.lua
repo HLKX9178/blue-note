@@ -13,10 +13,10 @@ if redis.call('EXISTS', key) == 0 then
     return -1
 end
 
--- 已达上限则移除最早的一条（score 最小）
-if redis.call('ZCARD', key) >= maxSize then
-    redis.call('ZPOPMIN', key)
-end
-
+-- 先更新再裁剪，重复刷新同一条记录不会逐次移除其他成员。
 redis.call('ZADD', key, timestamp, noteId)
+local overflow = redis.call('ZCARD', key) - maxSize
+if overflow > 0 then
+    redis.call('ZREMRANGEBYRANK', key, 0, overflow - 1)
+end
 return 0
