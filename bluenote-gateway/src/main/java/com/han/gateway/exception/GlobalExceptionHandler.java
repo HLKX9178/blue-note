@@ -59,7 +59,7 @@ public class GlobalExceptionHandler implements ErrorWebExceptionHandler {
                 body = Response.fail(e.getErrorCode(), e.getMessage());
             }
             default -> {
-                log.error("==> 网关全局异常捕获: ", ex);
+                log.error("网关处理失败，异常类型={}", ex.getClass().getSimpleName());
                 status = HttpStatus.INTERNAL_SERVER_ERROR;
                 body = Response.fail(ResponseCodeEnum.SYSTEM_ERROR);
             }

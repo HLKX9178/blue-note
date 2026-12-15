@@ -34,13 +34,12 @@ public class SaveNoteContentConsumer implements RocketMQListener<String> {
 
     @Override
     public void onMessage(String body) {
-        log.info("==> KV 消费发布笔记事务消息: {}", body);
         if (StringUtils.isBlank(body)) {
             return;
         }
         PublishNoteDTO publishNoteDTO = JsonUtils.parseObject(body, PublishNoteDTO.class);
         if (publishNoteDTO == null || StringUtils.isBlank(publishNoteDTO.getContentUuid())) {
-            log.warn("==> KV 发布笔记事务消息缺少 contentUuid，跳过, body: {}", body);
+            log.warn("KV 发布笔记事务消息缺少 contentUuid");
             return;
         }
 

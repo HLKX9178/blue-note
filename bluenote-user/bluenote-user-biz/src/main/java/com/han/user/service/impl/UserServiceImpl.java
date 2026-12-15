@@ -247,7 +247,7 @@ public class UserServiceImpl implements UserService {
         // 幂等：手机号已注册则直接返回既有用户 ID
         UserDO existed = selectByPhone(phone);
         if (Objects.nonNull(existed)) {
-            log.info("==> 手机号已注册, phone: {}, userId: {}", phone, existed.getId());
+            log.info("==> 手机号已注册, userId: {}", existed.getId());
             return Response.success(existed.getId());
         }
 

@@ -2,9 +2,7 @@ package com.han.auth.sms;
 
 import com.aliyun.dypnsapi20170525.Client;
 import com.aliyun.dypnsapi20170525.models.SendSmsVerifyCodeRequest;
-import com.aliyun.dypnsapi20170525.models.SendSmsVerifyCodeResponse;
 import com.aliyun.teautil.models.RuntimeOptions;
-import com.han.framework.common.util.JsonUtils;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -43,12 +41,10 @@ public class AliyunSmsHelper {
                 .setTemplateParam(templateParam);
         RuntimeOptions runtime = new RuntimeOptions();
         try {
-            log.info("==> 开始短信发送, phone: {}, signName: {}, templateCode: {}, templateParam: {}",
-                    phone, signName, templateCode, templateParam);
-            SendSmsVerifyCodeResponse response = client.sendSmsVerifyCodeWithOptions(request, runtime);
-            log.info("==> 短信发送成功, response: {}", JsonUtils.toJsonString(response));
+            client.sendSmsVerifyCodeWithOptions(request, runtime);
+            log.info("短信发送请求已完成");
         } catch (Exception error) {
-            log.error("==> 短信发送错误: ", error);
+            log.error("短信发送失败，异常类型={}", error.getClass().getSimpleName());
         }
     }
 }

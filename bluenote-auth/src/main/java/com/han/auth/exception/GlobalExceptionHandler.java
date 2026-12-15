@@ -29,8 +29,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(BizException.class)
     @ResponseBody
     public Response<Object> handleBizException(HttpServletRequest request, BizException e) {
-        log.warn("{} request error, errorCode: {}, errorMessage: {}",
-                request.getRequestURI(), e.getErrorCode(), e.getErrorMessage());
+        log.warn("{} request error, code={}", request.getRequestURI(), e.getErrorCode());
         return Response.fail(e);
     }
 
@@ -46,19 +45,17 @@ public class GlobalExceptionHandler {
                 sb.append(error.getField())
                         .append(' ')
                         .append(error.getDefaultMessage())
-                        .append(", 当前值: '")
-                        .append(error.getRejectedValue())
-                        .append("'; "));
+                        .append("；"));
         String errorMessage = sb.toString();
 
-        log.warn("{} request param invalid: {}", request.getRequestURI(), errorMessage);
+        log.warn("{} request param invalid", request.getRequestURI());
         return Response.fail(errorCode, errorMessage);
     }
 
     @ExceptionHandler(Exception.class)
     @ResponseBody
     public Response<Object> handleOtherException(HttpServletRequest request, Exception e) {
-        log.error("{} request error: ", request.getRequestURI(), e);
+        log.error("{} request error, type={}", request.getRequestURI(), e.getClass().getSimpleName());
         return Response.fail(ResponseCodeEnum.SYSTEM_ERROR);
     }
 }

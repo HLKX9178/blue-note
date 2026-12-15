@@ -24,6 +24,19 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void rejectedCredentialIsNotReturned() {
+        var errors = new org.springframework.validation.BeanPropertyBindingResult(new Object(), "login");
+        errors.addError(new org.springframework.validation.FieldError(
+                "login", "password", "private-value", false, null, null, "格式错误"));
+        var error = new org.springframework.web.bind.MethodArgumentNotValidException(
+                new org.springframework.core.MethodParameter(
+                        GlobalExceptionHandler.class.getDeclaredMethods()[0], -1), errors);
+        var response = handler.handleMethodArgumentNotValidException(request, error);
+        assertFalse(response.getMessage().contains("private-value"));
+        assertFalse(response.isSuccess());
+    }
+
+    @Test
     void handleOtherException_returnsSystemError() {
         Response<Object> r = handler.handleOtherException(request, new RuntimeException("boom"));
         assertFalse(r.isSuccess());

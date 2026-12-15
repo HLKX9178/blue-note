@@ -71,7 +71,6 @@ public class VerificationCodeServiceImpl implements VerificationCodeService {
 
         // 生成 6 位数字验证码
         String verificationCode = RandomUtil.randomNumbers(6);
-        log.info("==> 手机号: {}, 已生成验证码：【{}】", phone, verificationCode);
 
         // 异步调用阿里云短信认证服务发送验证码
         taskExecutor.execute(() -> {

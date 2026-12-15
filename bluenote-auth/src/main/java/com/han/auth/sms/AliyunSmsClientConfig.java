@@ -40,7 +40,7 @@ public class AliyunSmsClientConfig {
             config.endpoint = "dypnsapi.aliyuncs.com";
             return new Client(config);
         } catch (Exception e) {
-            log.error("初始化阿里云短信发送客户端错误: ", e);
+            log.error("初始化阿里云短信发送客户端错误，异常类型={}", e.getClass().getSimpleName());
             return null;
         }
     }

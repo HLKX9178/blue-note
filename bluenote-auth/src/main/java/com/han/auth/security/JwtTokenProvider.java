@@ -159,7 +159,7 @@ public class JwtTokenProvider {
             parseClaims(token);
             return true;
         } catch (Exception e) {
-            log.warn("JWT validation failed: {}", e.getMessage());
+            log.warn("JWT validation failed，异常类型={}", e.getClass().getSimpleName());
             return false;
         }
     }

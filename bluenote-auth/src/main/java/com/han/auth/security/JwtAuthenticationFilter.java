@@ -65,7 +65,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 }
             }
         } catch (Exception e) {
-            log.error("JWT authentication failed: {}", e.getMessage(), e);
+            log.error("JWT authentication failed，异常类型={}", e.getClass().getSimpleName());
         }
 
         filterChain.doFilter(request, response);

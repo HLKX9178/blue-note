@@ -77,7 +77,7 @@ public class JwtTokenHelper {
             parseClaims(token);
             return true;
         } catch (Exception e) {
-            log.warn("网关 JWT 校验失败: {}", e.getMessage());
+            log.warn("网关 JWT 校验失败，异常类型={}", e.getClass().getSimpleName());
             return false;
         }
     }
