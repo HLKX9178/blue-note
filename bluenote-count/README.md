@@ -1,6 +1,6 @@
 # bluenote-count
 
-计数服务，端口 **8087**。负责笔记/用户维度计数（点赞、收藏、评论、粉丝、关注、笔记数）的维护与查询，`t_note_count`/`t_user_count` 唯一属主。**仅内网 RPC，不经网关**。
+计数服务，端口 **8087**。负责笔记/用户维度计数（点赞、收藏、评论、粉丝、关注、笔记数）的维护与查询，`t_note_count`、`t_user_count` 和互动去重表的唯一属主。**仅内网 RPC，不经网关**。
 
 模块分为 `bluenote-count-api`（契约）与 `bluenote-count-biz`（实现）。启动类：`BluenoteCountApplication`。
 
@@ -16,15 +16,14 @@
 
 ## 关键设计
 
-- **并行直消费源 Topic**：与 note/relation 的落库消费者**并行**消费 `LikeUnlikeTopic`/`CollectUnCollectTopic`/`FollowUnfollowTopic` 等源事件，按 noteId/userId 净算增量
-- **聚合**：高并发 Reactor `bufferTimeout(1000, 1s)` 批量聚合后 `HINCRBY`（仅当 Redis key 已存在），再转发落库 Topic
-- **落库**：`*2DBConsumer` 用 Guava 令牌桶（5000/s）削峰，编程式事务**同时原子更新** `t_note_count` 与 `t_user_count` 两表
+- **笔记点赞和收藏** 直接消费源事件。带 eventId 的消息在一次本地事务中登记去重记录、增减笔记和作者计数。提交后删除两种缓存。重投已处理事件只重试失效缓存。参见[升级顺序](../README.md#已有环境升级互动链路)。
+- **旧消息** 缺少 eventId 时才沿用原有 Reactor 批处理及转发落库流程。升级前需排空这些消息。关注、粉丝等其他计数链路保持原逻辑。
 - **查询**：Redis Hash → PG → 0 兜底回填；批量走 Pipeline；随机 TTL（1h + 0~4h）
 - **漂移纠偏**：计数漂移由 bluenote-data-align 每日凌晨对齐（本服务不负责修复）
 
 ## 数据库表
 
-`t_note_count`、`t_user_count`（DDL 见 `docs/sql/`）。
+`t_note_count`、`t_user_count`、`t_note_interaction_inbox`（DDL 见 `docs/sql/`）。
 
 ## Redis Key
 
@@ -50,7 +49,7 @@
 | Topic | 说明 |
 |-------|------|
 | `CountFans2DBTopic` / `CountFollowing2DBTopic` | 粉丝/关注计数落库 |
-| `CountNoteLike2DBTopic` / `CountNoteCollect2DBTopic` | 点赞/收藏计数落库 |
+| `CountNoteLike2DBTopic` / `CountNoteCollect2DBTopic` | 旧版点赞/收藏计数落库 |
 | `CountNoteComment2DBTopic` | 评论计数落库 |
 
 ## 关键类

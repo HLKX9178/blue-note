@@ -125,7 +125,7 @@ userId: {{userId}}
     });
 %}
 
-### 7. 查询不存在的笔记应返回 NOTE-20002（并写空值缓存防穿透）—— 环境 note-direct
+### 7. 查询不存在的笔记应返回 NOTE-20002（主库核验状态）—— 环境 note-direct
 POST {{noteHost}}{{noteBasePath}}/note/detail
 Content-Type: application/json
 userId: {{userId}}

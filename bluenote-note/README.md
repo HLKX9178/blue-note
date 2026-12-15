@@ -1,6 +1,6 @@
 # bluenote-note
 
-笔记服务，端口 **8085**。负责笔记发布/编辑/删除/可见性/置顶/点赞/收藏与个人主页列表，是 `t_channel`/`t_topic`/`t_channel_topic_rel`/`t_note`/`t_note_like`/`t_note_collection` 六张表的**唯一属主**。
+笔记服务，端口 **8085**。负责笔记发布/编辑/删除/可见性/置顶/点赞/收藏与个人主页列表，是 `t_channel`/`t_topic`/`t_channel_topic_rel`/`t_note`/`t_note_like`/`t_note_collection` 及互动发件表的**唯一属主**。
 
 模块分为 `bluenote-note-api`（契约）与 `bluenote-note-biz`（实现）。启动类：`BluenoteNoteApplication`（@MapperScan）。核心服务 `NoteServiceImpl`（约 1600 行）。详细设计见 [bluenote-note-biz/DESIGN.md](bluenote-note-biz/DESIGN.md)。
 
@@ -25,20 +25,19 @@
 | `/note/note/like` / `unlike` | POST | 点赞/取消点赞 | 需 JWT |
 | `/note/note/collect` / `uncollect` | POST | 收藏/取消收藏 | 需 JWT |
 | `/note/note/published/list` | POST | 已发布笔记列表（个人主页） | 白名单 |
-| `/note/note/isLikedAndCollectedData` | POST | 批量查点赞/收藏状态 | 需 JWT |
+| `/note/note/isLikedAndCollectedData` | POST | 查单篇点赞/收藏状态 | 需 JWT |
 
 ## 关键设计
 
 - **发布**：正文非空走 RocketMQ **事务消息**（`PublishNoteTransactionTopic`）——本地事务写 `t_note` 成功后才由 KV 服务写 ScyllaDB 正文；正文为空直接落库
-- **详情三级缓存**：Caffeine L1（1万条/1h）→ Redis L2 → DB；`"null"` 哨兵防穿透、随机 TTL 防雪崩；CompletableFuture 并发拉取用户信息 + 正文
+- **详情三级缓存**：Caffeine L1（1万条/1h）→ Redis L2 → DB；先核实主库权限，旧空值和不完整的正文回源重查，随机 TTL 防雪崩；CompletableFuture 并发拉取用户信息 + 正文
 - **缓存一致性**：更新/删除采用**延迟双删**（先 DEL Redis → 写库 → 1s 后二次删）+ 广播 `DeleteNoteLocalCacheTopic` 删除各实例 L1 缓存
-- **点赞/收藏判重**：Redis **Roaring Bitmap**（redis-roaring 模块 `R64.SETBIT/GETBIT`）精确判重，替代布隆过滤器；ZSet 维护最近列表（点赞上限 100、收藏上限 300）
-- **顺序消费**：`asyncSendOrderly`（hashKey=userId）保证同一用户事件有序；落库用 PG `ON CONFLICT ... WHERE status<>EXCLUDED` 幂等
-- 7 个 Lua 脚本（`resources/lua/`）保证点赞/收藏等操作原子性
+- **点赞与收藏** 使用 PostgreSQL 唯一键和条件更新，关系发生变化才在同一事务写入发件表。定时任务按用户 ID 路由并确认发送，失败后退避重试。历史无 eventId 消息才由旧消费者写关系。Redis 位图和最近列表在提交后刷新，重放时按当前关系修复。
+- **私密笔记** 详情先查当前权限，公开列表缓存批量复核，私密操作提交后失效两级缓存。发布待确认及正文未就绪时，调用方按笔记 ID 重查。详见[返回码和升级顺序](../README.md#已有环境升级互动链路)。
 
 ## 数据库表
 
-`t_note`、`t_note_like`、`t_note_collection`、`t_channel`、`t_topic`、`t_channel_topic_rel`（DDL 见 `docs/sql/`）。
+`t_note`、`t_note_interaction_outbox`、`t_note_like`、`t_note_collection`、`t_channel`、`t_topic`、`t_channel_topic_rel`（DDL 见 `docs/sql/`）。
 
 ## Redis Key（`RedisKeyConstants`）
 

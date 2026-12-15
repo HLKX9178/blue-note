@@ -11,6 +11,8 @@
 | `POST /search/note` | POST | 笔记搜索（关键词、类型、时间范围、排序） |
 | `POST /search/user` | POST | 用户搜索（昵称） |
 
+笔记搜索会在返回前用 PostgreSQL 批量核验当前页命中的笔记是否仍公开且正常展示。若数据库核验失败，请求失败，不会直接返回未核验的 ES 数据。索引同步期间该页可能不足一页，总命中数也可能滞后。
+
 ## ES 索引设计
 
 索引 `note`、`user`，mapping 定义在 `scripts/es-index/create-indices.sh`：

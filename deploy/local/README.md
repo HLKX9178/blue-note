@@ -51,7 +51,7 @@ PowerJob Server 固定使用 Compose 网络地址 `10.90.20.10`，避免容器�
 
 ### 5. 初始化业务数据
 
-以下命令只需要在空数据卷上执行一次：
+以下命令仅用于空数据卷。PostgreSQL 的 [初始化脚本](postgres/init.sql) 已包含笔记互动发件表和计数去重表。已有数据库请按[升级说明](../../README.md#已有环境升级互动链路)执行增量 SQL，避免重复导入种子数据。
 
 ```bash
 # Bluenote PostgreSQL 表和种子数据

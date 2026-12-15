@@ -41,10 +41,10 @@
 
 ## bluenote-spring-boot-starter-biz-operationlog
 
-AOP 切面记录接口入参/出参/耗时，用于问题排查。
+AOP 切面记录操作描述、类名、方法名、耗时和是否正常返回。
 
 - `aspect/ApiOperationLog.java`：方法级注解，用法 `@ApiOperationLog(description = "xxx")`
-- `aspect/ApiOperationLogAspect.java`：@Around 切面；对 MultipartFile/Servlet 对象自动脱敏，序列化失败降级为占位符
+- `aspect/ApiOperationLogAspect.java`：@Around 切面；不读取请求参数、返回内容或异常文本
 - `config/ApiOperationLogAutoConfiguration.java`：注册切面 Bean
 
 ## bluenote-spring-boot-starter-rpc
